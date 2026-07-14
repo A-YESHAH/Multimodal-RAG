@@ -63,14 +63,9 @@ image search, so both are searchable and answerable alongside the text.
   answer, instructed to say when something isn't in the document rather
   than guessing.
 
-**Two interchangeable front-ends** (use one at a time):
+**Front-ends**:
 
 - `app.py` — Streamlit UI
-- `server.py` + `frontend/` — a FastAPI backend with a plain HTML/CSS/JS
-  frontend. Ingestion runs in a background thread with a pollable status
-  endpoint, so long processing (PDF parsing can take 20–40+ minutes on
-  `hi_res`) never holds open a connection that can time out and disconnect
-  the browser, unlike Streamlit's persistent WebSocket.
 
 ## Project structure
 
@@ -80,8 +75,6 @@ ingest.py       — PDF → text/table/image extraction → vector databases
 retrieval.py    — hybrid search, reranking, image search
 llm.py          — context building + Ollama generation
 app.py          — Streamlit front-end
-server.py       — FastAPI backend for the HTML/JS front-end
-frontend/       — index.html, style.css, app.js
 requirements.txt
 ```
 
@@ -144,9 +137,6 @@ use, that means it's already running — you don't need to start it again.
 
 ## 2. Run
 
-Pick **one** of the two front-ends below — don't run both against the same
-project folder at once, and don't mix ingestion methods (see
-Troubleshooting → "Old document's content keeps showing up").
 
 ### Option A — Streamlit
 
@@ -156,15 +146,6 @@ streamlit run app.py
 
 Open the local URL it prints, upload a PDF in the sidebar, click
 **Process this PDF**, then ask questions once it's ready.
-
-### Option B — HTML/JS + FastAPI
-
-```bash
-python server.py
-```
-
-Open `http://localhost:8000`, upload a PDF, watch it process in the live
-log panel, then ask questions.
 
 ## Configuration
 
