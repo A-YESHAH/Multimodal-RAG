@@ -13,34 +13,10 @@ from langchain_chroma import Chroma
 from langchain_core.documents import Document
 from langchain_huggingface import HuggingFaceEmbeddings
 
-from transformers import (
-    CLIPModel,
-    CLIPProcessor,
-)
+from transformers import CLIPModel, CLIPProcessor
 
-from config import *
+import config
 
-DENSE_CANDIDATES = 20      
-BM25_CANDIDATES = 20      
-FUSION_CANDIDATES = 20     
-RRF_K = 60                
-
-RERANKER_MODEL = "BAAI/bge-reranker-v2-m3"
-
-embedding_model = HuggingFaceEmbeddings(
-    model_name=TEXT_MODEL,
-    encode_kwargs={"normalize_embeddings": True},
-)
-
-text_db = Chroma(
-    persist_directory=TEXT_DB,
-    embedding_function=embedding_model,
-    collection_metadata={"hnsw:space": "cosine"},
-)
-
-print("Loading reranker model (this happens once at startup)...")
-
-reranker = CrossEncoder(RERANKER_MODEL)
 
 def _tokenize(text):
     return re.findall(r"\w+", text.lower())
@@ -50,248 +26,190 @@ def _content_key(text):
     return hashlib.md5(text.encode("utf-8")).hexdigest()
 
 
-print("Building BM25 index over text DB...")
+class Retriever:
+    """Holds every loaded model/index needed for retrieval."""
 
-_raw = text_db._collection.get(include=["documents", "metadatas"])
+    def __init__(self):
+        self.embedding_model = None
+        self.text_db = None
+        self.reranker = None
+        self.bm25_index = None
+        self._corpus_docs = {}
+        self._corpus_texts = []
+        self._corpus_keys = []
+        self.image_collection = None
+        self.clip_model = None
+        self.clip_processor = None
 
-_corpus_docs = {}  # content_key -> Document
-_corpus_texts = []  # aligned list of texts, same order as _corpus_keys
-_corpus_keys = []
+    @classmethod
+    def load(cls):
+        """Loads every model and index fresh. Expensive — call once and cache."""
+        self = cls()
 
-for content, metadata in zip(_raw["documents"], _raw["metadatas"]):
-    key = _content_key(content)
-    if key in _corpus_docs:
-        continue  # skip exact duplicates
-    _corpus_docs[key] = Document(page_content=content, metadata=metadata)
-    _corpus_texts.append(content)
-    _corpus_keys.append(key)
-
-_tokenized_corpus = [_tokenize(t) for t in _corpus_texts]
-bm25_index = BM25Okapi(_tokenized_corpus)
-
-print(f"BM25 index built over {len(_corpus_texts)} chunks.")
-
-client = chromadb.PersistentClient(
-    path=IMAGE_DB
-)
-
-image_collection = client.get_collection(
-    "images"
-)
-
-clip_model = CLIPModel.from_pretrained(
-    CLIP_MODEL
-)
-
-clip_processor = CLIPProcessor.from_pretrained(
-    CLIP_MODEL
-)
-
-def dense_search(question, k=DENSE_CANDIDATES):
-    results = text_db.similarity_search_with_score(question, k=k)
-    # results: list of (Document, distance) -- lower distance = more similar
-    ranked_keys = [_content_key(doc.page_content) for doc, _ in results]
-    return ranked_keys
-
-def bm25_search(question, k=BM25_CANDIDATES):
-    tokenized_query = _tokenize(question)
-    scores = bm25_index.get_scores(tokenized_query)
-    top_indices = np.argsort(scores)[::-1][:k]
-    ranked_keys = [_corpus_keys[i] for i in top_indices]
-    return ranked_keys
-def reciprocal_rank_fusion(rankings, k=RRF_K):
-    """
-    rankings: list of ranked key-lists (best first), e.g.
-        [dense_ranked_keys, bm25_ranked_keys]
-    Returns dict: key -> fused score (higher = better)
-    """
-    fused_scores = defaultdict(float)
-    for ranking in rankings:
-        for rank, key in enumerate(ranking, start=1):
-            fused_scores[key] += 1.0 / (k + rank)
-    return fused_scores
-
-def rerank(question, candidate_docs, top_k):
-    if not candidate_docs:
-        return []
-
-    pairs = [(question, doc.page_content) for doc in candidate_docs]
-    scores = reranker.predict(pairs)
-
-    ranked = sorted(
-        zip(candidate_docs, scores),
-        key=lambda x: x[1],
-        reverse=True,
-    )
-
-    return [doc for doc, _ in ranked[:top_k]]
-
-def retrieve_text(question):
-
-    dense_keys = dense_search(question, k=DENSE_CANDIDATES)
-    bm25_keys = bm25_search(question, k=BM25_CANDIDATES)
-
-    fused_scores = reciprocal_rank_fusion([dense_keys, bm25_keys])
-
-    top_fused_keys = sorted(
-        fused_scores.keys(),
-        key=lambda key: fused_scores[key],
-        reverse=True,
-    )[:FUSION_CANDIDATES]
-
-    candidate_docs = [_corpus_docs[key] for key in top_fused_keys if key in _corpus_docs]
-
-    docs = rerank(question, candidate_docs, top_k=TOP_K)
-
-    return docs
-def retrieve_tables(text_docs):
-
-    tables = []
-
-    for doc in text_docs:
-
-        if doc.metadata.get("type") == "table":
-
-            tables.append(doc)
-
-    return tables
-
-
-def retrieve_images(question, k=3):
-
-    inputs = clip_processor(
-        text=[question],
-        return_tensors="pt",
-        padding=True,
-    )
-
-    with torch.no_grad():
-
-        embedding = clip_model.get_text_features(
-            **inputs
+        self.embedding_model = HuggingFaceEmbeddings(
+            model_name=config.TEXT_MODEL,
+            encode_kwargs={"normalize_embeddings": True},
         )
 
-    if not isinstance(embedding, torch.Tensor):
-        embedding = embedding.pooler_output
+        self.text_db = Chroma(
+            persist_directory=config.TEXT_DB,
+            embedding_function=self.embedding_model,
+            collection_metadata={"hnsw:space": "cosine"},
+        )
 
-    embedding = embedding.squeeze()
+        self.reranker = CrossEncoder(config.RERANKER_MODEL)
 
-    embedding = embedding / embedding.norm()
+        raw = self.text_db._collection.get(include=["documents", "metadatas"])
+        for content, metadata in zip(raw["documents"], raw["metadatas"]):
+            key = _content_key(content)
+            if key in self._corpus_docs:
+                continue
+            self._corpus_docs[key] = Document(page_content=content, metadata=metadata)
+            self._corpus_texts.append(content)
+            self._corpus_keys.append(key)
 
-    embedding = embedding.cpu().numpy().tolist()
+        tokenized_corpus = [_tokenize(t) for t in self._corpus_texts]
+        self.bm25_index = BM25Okapi(tokenized_corpus) if tokenized_corpus else None
 
-    results = image_collection.query(
+        client = chromadb.PersistentClient(path=config.IMAGE_DB)
+        try:
+            self.image_collection = client.get_collection("images")
+        except Exception:
+            self.image_collection = None  # no images indexed for this PDF
 
-        query_embeddings=[embedding],
+        self.clip_model = CLIPModel.from_pretrained(config.CLIP_MODEL)
+        self.clip_processor = CLIPProcessor.from_pretrained(config.CLIP_MODEL)
 
-        n_results=k,
+        return self
 
-    )
-    
+    def _dense_search(self, question, k):
+        results = self.text_db.similarity_search_with_score(question, k=k)
+        return [_content_key(doc.page_content) for doc, _ in results]
 
-    images = []
+    def _bm25_search(self, question, k):
+        if self.bm25_index is None:
+            return []
+        tokenized_query = _tokenize(question)
+        scores = self.bm25_index.get_scores(tokenized_query)
+        top_indices = np.argsort(scores)[::-1][:k]
+        return [self._corpus_keys[i] for i in top_indices]
 
-    if len(results["metadatas"]) > 0:
+    @staticmethod
+    def _reciprocal_rank_fusion(rankings, k=config.RRF_K):
+        fused_scores = defaultdict(float)
+        for ranking in rankings:
+            for rank, key in enumerate(ranking, start=1):
+                fused_scores[key] += 1.0 / (k + rank)
+        return fused_scores
 
-        for metadata in results["metadatas"][0]:
+    def _rerank(self, question, candidate_docs, top_k):
+        if not candidate_docs:
+            return []
+        pairs = [(question, doc.page_content) for doc in candidate_docs]
+        scores = self.reranker.predict(pairs)
+        ranked = sorted(zip(candidate_docs, scores), key=lambda x: x[1], reverse=True)
+        return [doc for doc, _ in ranked[:top_k]]
 
-            images.append(metadata)
+    def retrieve_text(self, question):
+        dense_keys = self._dense_search(question, k=config.DENSE_CANDIDATES)
+        bm25_keys = self._bm25_search(question, k=config.BM25_CANDIDATES)
+        fused_scores = self._reciprocal_rank_fusion([dense_keys, bm25_keys])
 
-    return images
+        top_fused_keys = sorted(fused_scores, key=lambda k: fused_scores[k], reverse=True)
+        top_fused_keys = top_fused_keys[: config.FUSION_CANDIDATES]
 
-def retrieve_page_images(text_docs):
+        candidate_docs = [
+            self._corpus_docs[key] for key in top_fused_keys if key in self._corpus_docs
+        ]
+        return self._rerank(question, candidate_docs, top_k=config.TOP_K)
 
-    page_numbers = set()
+    @staticmethod
+    def retrieve_tables(text_docs):
+        return [doc for doc in text_docs if doc.metadata.get("type") == "table"]
 
-    for doc in text_docs:
+    def retrieve_images(self, question, k=config.IMAGE_TOP_K, max_distance=config.IMAGE_MAX_DISTANCE):
+        """CLIP-based semantic image search, filtered by a distance threshold
+        so irrelevant images aren't returned just to fill k slots."""
+        if self.image_collection is None:
+            return []
 
-        page = doc.metadata.get("page")
+        inputs = self.clip_processor(text=[question], return_tensors="pt", padding=True)
+        with torch.no_grad():
+            embedding = self.clip_model.get_text_features(**inputs)
+        if not isinstance(embedding, torch.Tensor):
+            embedding = embedding.pooler_output
+        embedding = embedding.squeeze()
+        embedding = embedding / embedding.norm()
+        embedding = embedding.cpu().numpy().tolist()
 
-        if page is not None:
+        results = self.image_collection.query(
+            query_embeddings=[embedding],
+            n_results=k,
+            include=["metadatas", "distances"],
+        )
 
-            page_numbers.add(page)
+        images = []
+        if results["metadatas"]:
+            for metadata, distance in zip(results["metadatas"][0], results["distances"][0]):
+                if distance <= max_distance:
+                    images.append({**metadata, "distance": distance, "source": "clip"})
+        return images
 
-    page_images = []
+    def retrieve_page_images(self, text_docs, top_n_pages=config.PAGE_IMAGE_TOP_N_PAGES):
+        """Only pull images from the top-N highest-ranked text pages, not
+        every page any retrieved chunk happens to touch."""
+        if self.image_collection is None:
+            return []
 
-    image_data = image_collection.get()
+        page_numbers = set()
+        for doc in text_docs[:top_n_pages]:
+            page = doc.metadata.get("page")
+            if page is not None:
+                page_numbers.add(page)
 
-    for metadata in image_data["metadatas"]:
+        if not page_numbers:
+            return []
 
-        if metadata["page"] in page_numbers:
+        page_images = []
+        image_data = self.image_collection.get()
+        for metadata in image_data["metadatas"]:
+            if metadata["page"] in page_numbers:
+                page_images.append({**metadata, "source": "page_match"})
+        return page_images
 
-            page_images.append(metadata)
+    @staticmethod
+    def merge_images(clip_images, page_images, limit=config.MAX_IMAGES_DISPLAYED):
+        merged = {}
+        for img in clip_images:
+            merged[img["image_path"]] = img
+        for img in page_images:
+            merged.setdefault(img["image_path"], img)
+        return list(merged.values())[:limit]
 
-    return page_images
-def merge_images(clip_images, page_images):
+    def retrieve(self, question):
+        text_docs = self.retrieve_text(question)
+        table_docs = self.retrieve_tables(text_docs)
+        clip_images = self.retrieve_images(question)
+        page_images = self.retrieve_page_images(text_docs)
+        images = self.merge_images(clip_images, page_images)
 
-    merged = {}
-
-    for img in clip_images:
-
-        merged[img["image_path"]] = img
-
-    for img in page_images:
-
-        merged[img["image_path"]] = img
-
-    return list(merged.values())
-
-def retrieve(question):
-
-    text_docs = retrieve_text(question)
-
-    table_docs = retrieve_tables(text_docs)
-
-    clip_images = retrieve_images(question)
-
-    page_images = retrieve_page_images(text_docs)
-
-    images = merge_images(
-        clip_images,
-        page_images,
-    )
-
-    return {
-
-        "text": text_docs,
-
-        "tables": table_docs,
-
-        "images": images,
-
-    }
+        return {"text": text_docs, "tables": table_docs, "images": images}
 
 
 if __name__ == "__main__":
-
+    retriever = Retriever.load()
     while True:
-
-        question = input(
-            "\nQuestion (exit to quit): "
-        )
-
+        question = input("\nQuestion (exit to quit): ")
         if question.lower() == "exit":
-
             break
-
-        results = retrieve(question)
+        results = retriever.retrieve(question)
 
         print("\n================ TEXT ================\n")
-
         for i, doc in enumerate(results["text"], start=1):
-
-            print(f"\nChunk {i}")
-
-            print("-" * 60)
-
+            print(f"\nChunk {i}\n" + "-" * 60)
             print(doc.page_content[:500])
 
-        print("\n================ TABLES ================\n")
-
-        print(f"Tables Retrieved: {len(results['tables'])}")
-
-        print("\n================ IMAGES ================\n")
-
+        print(f"\n================ TABLES ({len(results['tables'])}) ================\n")
+        print(f"\n================ IMAGES ({len(results['images'])}) ================\n")
         for image in results["images"]:
-
-            print(image["image_path"])
+            print(image["image_path"], "distance:", image.get("distance"))

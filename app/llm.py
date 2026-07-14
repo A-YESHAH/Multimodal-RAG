@@ -1,23 +1,38 @@
+import logging
+
+import bleach
 from langchain_ollama import ChatOllama
 from langchain_core.prompts import ChatPromptTemplate
 
-from config import *
+import config
+
+logging.basicConfig(level=logging.INFO)
+
+ALLOWED_TABLE_TAGS = ["table", "thead", "tbody", "tr", "th", "td"]
+ALLOWED_TABLE_ATTRS = {}
 
 
-llm = ChatOllama(
-    model=OLLAMA_MODEL,
-    temperature=0,
-)
+def sanitize_table_html(html: str) -> str:
+    """Strip anything that isn't a plain table tag. Defends against a
+    malicious/crafted PDF trying to inject script or markup via a
+    'table' that unstructured mis-parses."""
+    if not html:
+        return html
+    return bleach.clean(
+        html,
+        tags=ALLOWED_TABLE_TAGS,
+        attributes=ALLOWED_TABLE_ATTRS,
+        strip=True,
+    )
 
 
 prompt = ChatPromptTemplate.from_template(
-"""
+    """
 You are a helpful research assistant.
 
 Use ONLY the information provided in the context below.
 
 If the answer cannot be found in the document, reply:
-
 "I could not find the answer in the uploaded document."
 
 -------------------------
@@ -39,77 +54,69 @@ Instructions:
 )
 
 
-def build_context(results):
+def get_llm():
+    """Creates the Ollama chat client. Call this once and reuse it
+    (app.py wraps this in @st.cache_resource)."""
+    return ChatOllama(model=config.OLLAMA_MODEL, temperature=0)
 
+
+def build_context(results):
     context = ""
 
     if results["text"]:
-
         context += "\n========== TEXT ==========\n\n"
-
         for doc in results["text"]:
-
-            context += f"""
-Page: {doc.metadata.get("page")}
-
-{doc.page_content}
-
-"""
+            context += f"\nPage: {doc.metadata.get('page')}\n\n{doc.page_content}\n\n"
 
     if results["tables"]:
-
         context += "\n========== TABLES ==========\n\n"
-
         for table in results["tables"]:
-
-            table_html = table.metadata.get("html")
-
+            table_html = sanitize_table_html(table.metadata.get("html"))
             table_repr = table_html if table_html else table.page_content
-
-            context += f"""
-Page: {table.metadata.get("page")}
-
-{table_repr}
-
-"""
+            context += f"\nPage: {table.metadata.get('page')}\n\n{table_repr}\n\n"
 
     return context
 
-def ask_llm(question, retrieval_results):
 
+class OllamaUnavailableError(Exception):
+    """Raised when Ollama can't be reached — caught by the UI to show
+    a friendly message instead of a stack trace."""
+
+
+def ask_llm(question, retrieval_results, llm=None):
+    """
+    Generates an answer. Raises OllamaUnavailableError with a friendly
+    message if the local Ollama server can't be reached, instead of
+    letting the raw connection error crash the caller.
+    """
     context = build_context(retrieval_results)
+    chain = prompt | (llm or get_llm())
 
-    chain = prompt | llm
-
-    response = chain.invoke({
-
-        "context": context,
-
-        "question": question
-
-    })
-
-    return response.content
+    try:
+        response = chain.invoke({"context": context, "question": question})
+        return response.content
+    except Exception as e:
+        logging.error(f"Ollama call failed: {e}")
+        raise OllamaUnavailableError(
+            "The AI model is not available right now. "
+            "Make sure Ollama is running locally (`ollama serve`) "
+            f"and that the '{config.OLLAMA_MODEL}' model is pulled "
+            f"(`ollama pull {config.OLLAMA_MODEL}`)."
+        ) from e
 
 
 if __name__ == "__main__":
+    from retrieval import Retriever
 
-    from retrieval import retrieve
-
+    retriever = Retriever.load()
     while True:
-
         question = input("\nQuestion (exit to quit): ")
-
         if question.lower() == "exit":
             break
-
-        retrieved = retrieve(question)
-
-        answer = ask_llm(
-            question,
-            retrieved
-        )
-
-        print("\nAnswer:\n")
-
-        print(answer)
+        retrieved = retriever.retrieve(question)
+        try:
+            answer = ask_llm(question, retrieved)
+            print("\nAnswer:\n")
+            print(answer)
+        except OllamaUnavailableError as e:
+            print(f"\n⚠️  {e}")
